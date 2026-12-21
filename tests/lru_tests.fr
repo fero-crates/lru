@@ -1,0 +1,117 @@
+//! Integration tests for `LruCache` and `WeightedLruCache`.
+
+use lru::{LruCache, WeightedLruCache};
+
+#[test]
+fn lru_basic_get_put_push_and_eviction_order() {
+    let mut cache = LruCache::new(3);
+    assert!(cache.is_empty());
+    assert_eq!(cache.cap(), 3);
+
+    assert_eq!(cache.put("a", 10), None);
+    assert_eq!(cache.put("b", 20), None);
+    assert_eq!(cache.put("c", 30), None);
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.peek_mru(), Some((&"c", &30)));
+    assert_eq!(cache.peek_lru(), Some((&"a", &10)));
+
+    // Touch "a" -> order becomes [a, c, b]
+    assert_eq!(cache.get(&"a"), Some(&10));
+    assert_eq!(cache.peek_mru(), Some((&"a", &10)));
+    assert_eq!(cache.peek_lru(), Some((&"b", &20)));
+
+    // Peek does NOT change order
+    assert_eq!(cache.peek(&"b"), Some(&20));
+    assert_eq!(cache.peek_lru(), Some((&"b", &20)));
+
+    // Push "d" -> evicts "b"
+    assert_eq!(cache.push("d", 40), Some(("b", 20)));
+    assert!(!cache.contains(&"b"));
+    assert_eq!(cache.len(), 3);
+
+    // Update existing key "c" returns old value and promotes to MRU
+    assert_eq!(cache.put("c", 300), Some(30));
+    let items: Vec<(&str, i32)> = cache.iter().map(|(&k, &v)| (k, v)).collect();
+    assert_eq!(items, vec![("c", 300), ("d", 40), ("a", 10)]);
+}
+
+#[test]
+fn lru_promote_demote_pop_resize_and_get_or_insert() {
+    let mut cache = LruCache::new(4);
+    cache.put(1, "one");
+    cache.put(2, "two");
+    cache.put(3, "three");
+
+    assert!(cache.demote(&3));
+    assert_eq!(cache.peek_lru(), Some((&3, &"three")));
+    assert!(cache.promote(&3));
+    assert_eq!(cache.peek_mru(), Some((&3, &"three")));
+
+    assert_eq!(cache.pop(&2), Some("two"));
+    assert_eq!(cache.len(), 2);
+
+    // get_or_insert & get_or_try_insert
+    assert_eq!(*cache.get_or_insert(4, || "four"), "four");
+    assert_eq!(*cache.get_or_insert(4, || "ignored"), "four");
+    let res: Result<&&str, &str> = cache.get_or_try_insert(5, || Err("boom"));
+    assert_eq!(res, Err("boom"));
+    let ok_res: Result<&&str, &str> = cache.get_or_try_insert(5, || Ok("five"));
+    assert_eq!(ok_res, Ok(&"five"));
+
+    // Resize down to 2 keeps only the 2 hottest keys (5 and 4)
+    cache.resize(2);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.contains(&5));
+    assert!(cache.contains(&4));
+    assert!(!cache.contains(&1));
+
+    // Zero capacity cache evicts immediately
+    let mut zero = LruCache::new(0);
+    assert_eq!(zero.push("x", 1), Some(("x", 1)));
+    assert!(zero.is_empty());
+}
+
+#[test]
+fn lru_free_list_reuse_stress() {
+    let mut cache = LruCache::new(16);
+    for i in 0..500u32 {
+        cache.put(i, i * 2);
+        if i % 3 == 0 {
+            let _ = cache.get(&(i.saturating_sub(5)));
+        }
+    }
+    assert_eq!(cache.len(), 16);
+    assert_eq!(cache.peek(&499), Some(&998));
+    cache.clear();
+    assert!(cache.is_empty());
+    assert_eq!(cache.pop_lru(), None);
+}
+
+#[test]
+fn weighted_lru_evicts_by_byte_budget() {
+    let mut cache = WeightedLruCache::new(100);
+    assert!(cache.push("a", 1, 40).is_empty());
+    assert!(cache.push("b", 2, 40).is_empty());
+    assert_eq!(cache.total_weight(), 80);
+
+    // Touch "a" so "b" is LRU
+    assert_eq!(cache.get(&"a"), Some(&1));
+
+    // Insert "c" (weight 50) -> needs 30 freed -> evicts "b" (weight 40)
+    let evicted = cache.push("c", 3, 50);
+    assert_eq!(evicted, vec![("b", 2)]);
+    assert_eq!(cache.total_weight(), 90);
+    assert!(cache.contains(&"a"));
+    assert!(cache.contains(&"c"));
+
+    // Shrink budget to 50 -> evicts "a" (weight 40), keeps "c" (weight 50)
+    let shrunk = cache.set_max_weight(50);
+    assert_eq!(shrunk, vec![("a", 1)]);
+    assert_eq!(cache.total_weight(), 50);
+    assert_eq!(cache.len(), 1);
+
+    // Item heavier than max_weight is rejected immediately
+    let too_big = cache.push("huge", 99, 60);
+    assert_eq!(too_big, vec![("huge", 99)]);
+    assert_eq!(cache.total_weight(), 50);
+}

@@ -1,0 +1,136 @@
+//! Weight-bounded (byte/pixel-budget) LRU cache built on top of [`crate::LruCache`].
+
+use std::hash::Hash;
+
+use crate::LruCache;
+
+struct WeightedEntry<V> {
+    value: V,
+    weight: u64,
+}
+
+/// An O(1) LRU cache bounded by total **weight** (e.g., bytes in RAM or texels in a GPU atlas)
+/// rather than entry count.
+///
+/// Inserting a new entry automatically evicts as many least recently used entries as needed
+/// so that `total_weight() <= max_weight()`.
+pub struct WeightedLruCache<K, V> {
+    inner: LruCache<K, WeightedEntry<V>>,
+    max_weight: u64,
+    total_weight: u64,
+}
+
+impl<K: Eq + Hash + Clone, V> WeightedLruCache<K, V> {
+    /// Creates a weight-bounded LRU cache with total weight budget `max_weight`.
+    pub fn new(max_weight: u64) -> WeightedLruCache<K, V> {
+        WeightedLruCache {
+            inner: LruCache::unbounded(),
+            max_weight,
+            total_weight: 0,
+        }
+    }
+
+    /// Number of entries currently stored.
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` if no entries are stored.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Maximum allowed total weight.
+    pub fn max_weight(&self) -> u64 {
+        self.max_weight
+    }
+
+    /// Sum of weights of all entries currently in the cache.
+    pub fn total_weight(&self) -> u64 {
+        self.total_weight
+    }
+
+    /// Returns `true` if `key` is present without changing recency order.
+    pub fn contains(&self, key: &K) -> bool {
+        self.inner.contains(key)
+    }
+
+    /// Returns a reference to the value for `key` and marks it as most recently used.
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        self.inner.get(key).map(|e| &e.value)
+    }
+
+    /// Returns a mutable reference to the value for `key` and marks it as most recently used.
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.inner.get_mut(key).map(|e| &mut e.value)
+    }
+
+    /// Returns a reference to the value for `key` without modifying recency order.
+    pub fn peek(&self, key: &K) -> Option<&V> {
+        self.inner.peek(key).map(|e| &e.value)
+    }
+
+    /// Returns the least recently used `(key, value, weight)` without modifying order.
+    pub fn peek_lru(&self) -> Option<(&K, &V, u64)> {
+        self.inner.peek_lru().map(|(k, e)| (k, &e.value, e.weight))
+    }
+
+    /// Inserts or updates `(key, value)` with `weight`, returning all evicted `(key, value)` pairs.
+    ///
+    /// If `weight > max_weight`, the item is not inserted and is returned immediately in the
+    /// evicted vector.
+    pub fn push(&mut self, key: K, value: V, weight: u64) -> Vec<(K, V)> {
+        let mut evicted = Vec::new();
+        if let Some(old) = self.inner.pop(&key) {
+            self.total_weight = self.total_weight.saturating_sub(old.weight);
+        }
+        if weight > self.max_weight {
+            evicted.push((key, value));
+            return evicted;
+        }
+        while self.total_weight + weight > self.max_weight {
+            let Some((ek, ee)) = self.inner.pop_lru() else {
+                break;
+            };
+            self.total_weight = self.total_weight.saturating_sub(ee.weight);
+            evicted.push((ek, ee.value));
+        }
+        self.inner.put(key, WeightedEntry { value, weight });
+        self.total_weight += weight;
+        evicted
+    }
+
+    /// Removes `key` and returns its value and weight if present.
+    pub fn pop(&mut self, key: &K) -> Option<(V, u64)> {
+        let e = self.inner.pop(key)?;
+        self.total_weight = self.total_weight.saturating_sub(e.weight);
+        Some((e.value, e.weight))
+    }
+
+    /// Removes and returns the least recently used `(key, value, weight)`.
+    pub fn pop_lru(&mut self) -> Option<(K, V, u64)> {
+        let (k, e) = self.inner.pop_lru()?;
+        self.total_weight = self.total_weight.saturating_sub(e.weight);
+        Some((k, e.value, e.weight))
+    }
+
+    /// Updates `max_weight` and evicts least recently used entries until within budget.
+    pub fn set_max_weight(&mut self, new_max_weight: u64) -> Vec<(K, V)> {
+        self.max_weight = new_max_weight;
+        let mut evicted = Vec::new();
+        while self.total_weight > self.max_weight {
+            let Some((ek, ee)) = self.inner.pop_lru() else {
+                break;
+            };
+            self.total_weight = self.total_weight.saturating_sub(ee.weight);
+            evicted.push((ek, ee.value));
+        }
+        evicted
+    }
+
+    /// Clears all entries and resets `total_weight` to `0`.
+    pub fn clear(&mut self) {
+        self.inner.clear();
+        self.total_weight = 0;
+    }
+}

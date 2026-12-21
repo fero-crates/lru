@@ -1,0 +1,31 @@
+//! Benchmarks for O(1) `LruCache` and `WeightedLruCache` operations.
+
+use lru::{LruCache, WeightedLruCache};
+
+#[bench]
+fn bench_lru_put_get_1000(b: &mut std::bench::Bencher) {
+    b.iter(|| {
+        let mut cache = LruCache::new(256);
+        let mut sum = 0u64;
+        for i in 0..1000u64 {
+            cache.put(i % 384, i);
+            if let Some(&v) = cache.get(&(i % 256)) {
+                sum += v;
+            }
+        }
+        std::bench::black_box(sum)
+    });
+}
+
+#[bench]
+fn bench_weighted_lru_push_500(b: &mut std::bench::Bencher) {
+    b.iter(|| {
+        let mut cache = WeightedLruCache::new(4096);
+        let mut evicted = 0usize;
+        for i in 0..500u64 {
+            let w = 16 + (i % 64);
+            evicted += cache.push(i, i, w).len();
+        }
+        std::bench::black_box(evicted)
+    });
+}
