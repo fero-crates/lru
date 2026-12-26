@@ -1,0 +1,34 @@
+//! Example: fixed-count `LruCache` and byte-bounded `WeightedLruCache`.
+
+use lru::{LruCache, WeightedLruCache};
+
+fn main() {
+    // 1. Entry-count bounded cache (e.g. parsed DNS records or metadata)
+    let mut meta = LruCache::new(2);
+    meta.put("index.html", "text/html");
+    meta.put("app.js", "application/javascript");
+    let _ = meta.get(&"index.html"); // promote index.html to MRU
+    if let Some((evicted_key, _)) = meta.push("styles.css", "text/css") {
+        println!("Metadata cache evicted: {}", evicted_key);
+    }
+
+    // 2. Byte-budget bounded cache (e.g. HTTP response or texture cache)
+    let mut responses: WeightedLruCache<&str, Vec<u8>> = WeightedLruCache::new(1024);
+    responses.push("/logo.png", vec![0u8; 400], 400);
+    responses.push("/hero.jpg", vec![0u8; 500], 500);
+    let _ = responses.get(&"/logo.png"); // keep logo hot
+
+    let evicted = responses.push("/bundle.js", vec![0u8; 600], 600);
+    for (path, body) in evicted {
+        println!("Evicted {} ({} bytes)", path, body.len());
+    }
+
+    println!(
+        "Cached entries ({}/{} bytes):",
+        responses.total_weight(),
+        responses.max_weight()
+    );
+    for (path, _, weight) in responses.iter() {
+        println!("  {} ({} bytes)", path, weight);
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "lru"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fast, zero-dependency, safe O(1) LRU and weight-bounded LRU caches for Fero"
 license = "MIT"
 repository = "https://github.com/fero-crates/lru"

@@ -115,3 +115,62 @@ fn weighted_lru_evicts_by_byte_budget() {
     assert_eq!(too_big, vec![("huge", 99)]);
     assert_eq!(cache.total_weight(), 50);
 }
+
+#[test]
+fn weighted_lru_parity_methods_and_overflow_safety() {
+    let mut cache = WeightedLruCache::new(100);
+    cache.push("a", 10, 30);
+    cache.push("b", 20, 40);
+    cache.push("c", 30, 30);
+
+    assert_eq!(cache.peek_mru(), Some((&"c", &30, 30)));
+    assert_eq!(cache.peek_lru(), Some((&"a", &10, 30)));
+
+    if let Some(v) = cache.peek_mut(&"a") {
+        *v = 11;
+    }
+    // peek_mut did not change recency order
+    assert_eq!(cache.peek_lru(), Some((&"a", &11, 30)));
+
+    assert!(cache.promote(&"a"));
+    assert_eq!(cache.peek_mru(), Some((&"a", &11, 30)));
+    assert!(cache.demote(&"a"));
+    assert_eq!(cache.peek_lru(), Some((&"a", &11, 30)));
+
+    let entries: Vec<(&str, i32, u64)> = cache.iter().map(|(&k, &v, w)| (k, v, w)).collect();
+    assert_eq!(entries, vec![("c", 30, 30), ("b", 20, 40), ("a", 11, 30)]);
+
+    // Clone and Debug work on both caches
+    let cloned = cache.clone();
+    assert_eq!(cloned.total_weight(), cache.total_weight());
+    assert!(format!("{:?}", cloned).contains("WeightedLruCache"));
+
+    // Near u64::MAX weights do not overflow
+    let mut huge = WeightedLruCache::new(u64::MAX);
+    assert!(huge.push("x", 1, u64::MAX - 5).is_empty());
+    let evicted = huge.push("y", 2, 10);
+    assert_eq!(evicted, vec![("x", 1)]);
+    assert_eq!(huge.total_weight(), 10);
+}
+
+#[test]
+fn lru_clone_debug_unbounded_and_resize_zero() {
+    let mut cache = LruCache::unbounded();
+    cache.put("x", 1);
+    cache.put("y", 2);
+    let cloned = cache.clone();
+    assert_eq!(cloned.len(), 2);
+    assert!(format!("{:?}", cloned).contains("\"y\": 2"));
+
+    cache.resize(0);
+    assert!(cache.is_empty());
+    assert_eq!(cache.cap(), 0);
+    assert_eq!(cache.put("z", 3), None);
+    assert!(cache.is_empty());
+
+    let panicked = std::panic::catch_unwind(|| {
+        let _ = cache.get_or_insert("z", || 3);
+    });
+    assert!(panicked.is_err());
+    assert!(cache.is_empty());
+}

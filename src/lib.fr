@@ -22,12 +22,13 @@
 
 mod weighted;
 
-use std::{collections::HashMap, hash::Hash};
+use std::{collections::HashMap, fmt, hash::Hash};
 
-pub use weighted::WeightedLruCache;
+pub use weighted::{WeightedLruCache, WeightedLruIter};
 
 const NONE_IDX: usize = usize::MAX;
 
+#[derive(Clone)]
 struct Node<K, V> {
     key: Option<K>,
     val: Option<V>,
@@ -39,6 +40,7 @@ struct Node<K, V> {
 ///
 /// Entries are ordered from Most Recently Used (MRU, head) to Least Recently Used (LRU, tail).
 /// Inserting beyond `cap` automatically evicts the least recently used entry.
+#[derive(Clone)]
 pub struct LruCache<K, V> {
     map: HashMap<K, usize>,
     nodes: Vec<Node<K, V>>,
@@ -49,7 +51,7 @@ pub struct LruCache<K, V> {
     unbounded: bool,
 }
 
-impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+impl<K, V> LruCache<K, V> {
     /// Creates an LRU cache that holds at most `cap` entries.
     ///
     /// A capacity of `0` creates a cache that immediately evicts every inserted item.
@@ -93,6 +95,43 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
         self.cap
     }
 
+    /// Returns the most recently used `(key, value)` pair without modifying order.
+    pub fn peek_mru(&self) -> Option<(&K, &V)> {
+        if self.head == NONE_IDX {
+            return None;
+        }
+        let n = &self.nodes[self.head];
+        Some((n.key.as_ref()?, n.val.as_ref()?))
+    }
+
+    /// Returns the least recently used `(key, value)` pair without modifying order.
+    pub fn peek_lru(&self) -> Option<(&K, &V)> {
+        if self.tail == NONE_IDX {
+            return None;
+        }
+        let n = &self.nodes[self.tail];
+        Some((n.key.as_ref()?, n.val.as_ref()?))
+    }
+
+    /// Removes all entries from the cache.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = NONE_IDX;
+        self.tail = NONE_IDX;
+    }
+
+    /// Returns all entries ordered from most recently used to least recently used.
+    pub fn iter(&self) -> LruIter<'_, K, V> {
+        LruIter {
+            nodes: &self.nodes,
+            cur: self.head,
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> LruCache<K, V> {
     /// Returns `true` if the cache contains `key` without modifying recency order.
     pub fn contains(&self, key: &K) -> bool {
         self.map.contains_key(key)
@@ -122,97 +161,6 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     pub fn peek_mut(&mut self, key: &K) -> Option<&mut V> {
         let idx = *self.map.get(key)?;
         self.nodes[idx].val.as_mut()
-    }
-
-    /// Returns the most recently used `(key, value)` pair without modifying order.
-    pub fn peek_mru(&self) -> Option<(&K, &V)> {
-        if self.head == NONE_IDX {
-            return None;
-        }
-        let n = &self.nodes[self.head];
-        Some((n.key.as_ref()?, n.val.as_ref()?))
-    }
-
-    /// Returns the least recently used `(key, value)` pair without modifying order.
-    pub fn peek_lru(&self) -> Option<(&K, &V)> {
-        if self.tail == NONE_IDX {
-            return None;
-        }
-        let n = &self.nodes[self.tail];
-        Some((n.key.as_ref()?, n.val.as_ref()?))
-    }
-
-    /// Inserts or updates `(key, value)` as most recently used.
-    ///
-    /// Returns the previous value if `key` was already present, or `None` otherwise
-    /// (evicting the least recently used entry silently if at capacity).
-    pub fn put(&mut self, key: K, value: V) -> Option<V> {
-        if let Some(&idx) = self.map.get(&key) {
-            self.move_to_front(idx);
-            return self.nodes[idx].val.replace(value);
-        }
-        if !self.unbounded && self.cap == 0 {
-            return None;
-        }
-        if !self.unbounded && self.map.len() >= self.cap {
-            let _ = self.pop_lru();
-        }
-        self.insert_front_new(key, value);
-        None
-    }
-
-    /// Inserts or updates `(key, value)` as most recently used and returns any evicted or
-    /// replaced `(key, value)` pair.
-    pub fn push(&mut self, key: K, value: V) -> Option<(K, V)> {
-        if let Some(&idx) = self.map.get(&key) {
-            self.move_to_front(idx);
-            let old = self.nodes[idx].val.replace(value)?;
-            return Some((key, old));
-        }
-        if !self.unbounded && self.cap == 0 {
-            return Some((key, value));
-        }
-        let evicted = if !self.unbounded && self.map.len() >= self.cap {
-            self.pop_lru()
-        } else {
-            None
-        };
-        self.insert_front_new(key, value);
-        evicted
-    }
-
-    /// Returns a reference to the value for `key`, inserting `f()` if absent.
-    pub fn get_or_insert<F: FnOnce() -> V>(&mut self, key: K, f: F) -> &V {
-        if self.map.contains_key(&key) {
-            let idx = *self.map.get(&key).unwrap();
-            self.move_to_front(idx);
-            return self.nodes[idx].val.as_ref().unwrap();
-        }
-        let val = f();
-        if !self.unbounded && self.cap > 0 && self.map.len() >= self.cap {
-            let _ = self.pop_lru();
-        }
-        let idx = self.insert_front_new(key, val);
-        self.nodes[idx].val.as_ref().unwrap()
-    }
-
-    /// Returns a reference to the value for `key`, or calls fallible `f()` to insert it.
-    pub fn get_or_try_insert<E, F: FnOnce() -> Result<V, E>>(
-        &mut self,
-        key: K,
-        f: F,
-    ) -> Result<&V, E> {
-        if self.map.contains_key(&key) {
-            let idx = *self.map.get(&key).unwrap();
-            self.move_to_front(idx);
-            return Ok(self.nodes[idx].val.as_ref().unwrap());
-        }
-        let val = f()?;
-        if !self.unbounded && self.cap > 0 && self.map.len() >= self.cap {
-            let _ = self.pop_lru();
-        }
-        let idx = self.insert_front_new(key, val);
-        Ok(self.nodes[idx].val.as_ref().unwrap())
     }
 
     /// Removes `key` from the cache and returns its value if present.
@@ -260,6 +208,21 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     }
 
     /// Resizes the cache capacity, evicting least recently used entries if `new_cap < self.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use lru::LruCache;
+    ///
+    /// let mut cache = LruCache::new(3);
+    /// cache.put("a", 1);
+    /// cache.put("b", 2);
+    /// cache.put("c", 3);
+    /// cache.resize(1);
+    /// assert_eq!(cache.len(), 1);
+    /// assert_eq!(cache.peek(&"c"), Some(&3));
+    /// assert_eq!(cache.peek(&"a"), None);
+    /// ```
     pub fn resize(&mut self, new_cap: usize) {
         self.cap = new_cap;
         self.unbounded = false;
@@ -268,47 +231,6 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
                 break;
             }
         }
-    }
-
-    /// Removes all entries from the cache.
-    pub fn clear(&mut self) {
-        self.map.clear();
-        self.nodes.clear();
-        self.free.clear();
-        self.head = NONE_IDX;
-        self.tail = NONE_IDX;
-    }
-
-    /// Returns all entries ordered from most recently used to least recently used.
-    pub fn iter(&self) -> LruIter<'_, K, V> {
-        LruIter {
-            nodes: &self.nodes,
-            cur: self.head,
-        }
-    }
-
-    fn insert_front_new(&mut self, key: K, value: V) -> usize {
-        let idx = if let Some(slot) = self.free.pop() {
-            self.nodes[slot] = Node {
-                key: Some(key.clone()),
-                val: Some(value),
-                prev: NONE_IDX,
-                next: NONE_IDX,
-            };
-            slot
-        } else {
-            let slot = self.nodes.len();
-            self.nodes.push(Node {
-                key: Some(key.clone()),
-                val: Some(value),
-                prev: NONE_IDX,
-                next: NONE_IDX,
-            });
-            slot
-        };
-        self.attach_front(idx);
-        self.map.insert(key, idx);
-        idx
     }
 
     fn detach(&mut self, idx: usize) {
@@ -367,6 +289,186 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     }
 }
 
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    /// Inserts or updates `(key, value)` as most recently used.
+    ///
+    /// Returns the previous value if `key` was already present, or `None` otherwise
+    /// (evicting the least recently used entry silently if at capacity).
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use lru::LruCache;
+    ///
+    /// let mut cache = LruCache::new(2);
+    /// assert_eq!(cache.put("a", 1), None);
+    /// assert_eq!(cache.put("a", 10), Some(1));
+    /// assert_eq!(cache.peek(&"a"), Some(&10));
+    /// ```
+    pub fn put(&mut self, key: K, value: V) -> Option<V> {
+        if let Some(&idx) = self.map.get(&key) {
+            self.move_to_front(idx);
+            return self.nodes[idx].val.replace(value);
+        }
+        if !self.unbounded && self.cap == 0 {
+            return None;
+        }
+        if !self.unbounded && self.map.len() >= self.cap {
+            let _ = self.pop_lru();
+        }
+        self.insert_front_new(key, value);
+        None
+    }
+
+    /// Inserts or updates `(key, value)` as most recently used and returns any evicted or
+    /// replaced `(key, value)` pair.
+    ///
+    /// Unlike [`LruCache::put`], `push` returns the evicted entry when the cache is full
+    /// (or the input `(key, value)` immediately when `cap == 0`).
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use lru::LruCache;
+    ///
+    /// let mut cache = LruCache::new(2);
+    /// assert_eq!(cache.push("a", 1), None);
+    /// assert_eq!(cache.push("b", 2), None);
+    /// assert_eq!(cache.push("c", 3), Some(("a", 1)));
+    /// ```
+    pub fn push(&mut self, key: K, value: V) -> Option<(K, V)> {
+        if let Some(&idx) = self.map.get(&key) {
+            self.move_to_front(idx);
+            let old = self.nodes[idx].val.replace(value)?;
+            return Some((key, old));
+        }
+        if !self.unbounded && self.cap == 0 {
+            return Some((key, value));
+        }
+        let evicted = if !self.unbounded && self.map.len() >= self.cap {
+            self.pop_lru()
+        } else {
+            None
+        };
+        self.insert_front_new(key, value);
+        evicted
+    }
+
+    /// Returns a reference to the value for `key`, inserting `f()` if absent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache has a capacity of `0`, because no entry can be stored to return
+    /// a reference to.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use lru::LruCache;
+    ///
+    /// let mut cache = LruCache::new(2);
+    /// assert_eq!(*cache.get_or_insert("a", || 42), 42);
+    /// assert_eq!(*cache.get_or_insert("a", || 99), 42);
+    /// ```
+    pub fn get_or_insert<F: FnOnce() -> V>(&mut self, key: K, f: F) -> &V {
+        assert!(
+            self.unbounded || self.cap > 0,
+            "cannot call get_or_insert on a zero-capacity LruCache"
+        );
+        let idx = if let Some(&existing) = self.map.get(&key) {
+            self.move_to_front(existing);
+            existing
+        } else {
+            let val = f();
+            if !self.unbounded && self.map.len() >= self.cap {
+                let _ = self.pop_lru();
+            }
+            self.insert_front_new(key, val)
+        };
+        self.nodes[idx]
+            .val
+            .as_ref()
+            .expect("inserted node has value")
+    }
+
+    /// Returns a reference to the value for `key`, or calls fallible `f()` to insert it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache has a capacity of `0`, because no entry can be stored to return
+    /// a reference to.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use lru::LruCache;
+    ///
+    /// let mut cache: LruCache<&str, i32> = LruCache::new(2);
+    /// let err: Result<&i32, &str> = cache.get_or_try_insert("a", || Err("missing"));
+    /// assert_eq!(err, Err("missing"));
+    /// let ok: Result<&i32, &str> = cache.get_or_try_insert("a", || Ok(7));
+    /// assert_eq!(ok, Ok(&7));
+    /// ```
+    pub fn get_or_try_insert<E, F: FnOnce() -> Result<V, E>>(
+        &mut self,
+        key: K,
+        f: F,
+    ) -> Result<&V, E> {
+        assert!(
+            self.unbounded || self.cap > 0,
+            "cannot call get_or_try_insert on a zero-capacity LruCache"
+        );
+        let idx = if let Some(&existing) = self.map.get(&key) {
+            self.move_to_front(existing);
+            existing
+        } else {
+            let val = f()?;
+            if !self.unbounded && self.map.len() >= self.cap {
+                let _ = self.pop_lru();
+            }
+            self.insert_front_new(key, val)
+        };
+        Ok(self.nodes[idx]
+            .val
+            .as_ref()
+            .expect("inserted node has value"))
+    }
+
+    fn insert_front_new(&mut self, key: K, value: V) -> usize {
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Node {
+                key: Some(key.clone()),
+                val: Some(value),
+                prev: NONE_IDX,
+                next: NONE_IDX,
+            };
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Node {
+                key: Some(key.clone()),
+                val: Some(value),
+                prev: NONE_IDX,
+                next: NONE_IDX,
+            });
+            slot
+        };
+        self.attach_front(idx);
+        self.map.insert(key, idx);
+        idx
+    }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for LruCache<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (k, v) in self.iter() {
+            map.entry(k, v);
+        }
+        map.finish()
+    }
+}
+
 /// Iterator over `(key, value)` pairs in [`LruCache`] ordered from MRU to LRU.
 pub struct LruIter<'a, K, V> {
     nodes: &'a [Node<K, V>],
@@ -383,5 +485,40 @@ impl<'a, K, V> Iterator for LruIter<'a, K, V> {
         let node = &self.nodes[self.cur];
         self.cur = node.next;
         Some((node.key.as_ref()?, node.val.as_ref()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_cap_get_or_insert_preserves_invariant() {
+        let mut cache: LruCache<&str, i32> = LruCache::new(0);
+        let res = std::panic::catch_unwind(|| {
+            let _ = cache.get_or_insert("a", || 1);
+        });
+        assert!(res.is_err());
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+
+        let res_try = std::panic::catch_unwind(|| {
+            let _: Result<&i32, &str> = cache.get_or_try_insert("a", || Ok(1));
+        });
+        assert!(res_try.is_err());
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn weighted_push_near_u64_max_does_not_overflow() {
+        let mut cache = WeightedLruCache::new(u64::MAX);
+        assert!(cache.push("a", 1, u64::MAX - 10).is_empty());
+        assert_eq!(cache.total_weight(), u64::MAX - 10);
+
+        let evicted = cache.push("b", 2, 20);
+        assert_eq!(evicted, vec![("a", 1)]);
+        assert_eq!(cache.total_weight(), 20);
+        assert_eq!(cache.peek(&"b"), Some(&2));
     }
 }
